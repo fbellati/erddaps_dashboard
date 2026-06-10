@@ -1,0 +1,36 @@
+##################################################
+###### --- ERDDAPS DASHBOARD  ---  ###############
+#
+
+#
+#
+# Last revision - Federico Bellati - 23/04/2024
+#
+#version: "3.9"
+services:
+  erddapdash:
+    container_name: ${NGINX_CONTAINER_NAME}
+    hostname: ${NGINX_CONTAINER_NAME}
+    image: nginx:${NGINX_VERSION}
+    restart: unless-stopped
+    volumes:
+      - /etc/localtime:/etc/localtime:ro
+      - ./dockerfiles/nginx/rootfs/usr/share/nginx/html/:/usr/share/nginx/html:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: 10m
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/"]
+    networks:
+      - service-network
+
+networks:
+  service-network:
+    driver: bridge
+    name: ${NETWORK}
+    external: true
+
+
+  

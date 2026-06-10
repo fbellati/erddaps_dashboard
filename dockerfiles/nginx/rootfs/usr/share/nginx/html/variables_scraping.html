@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <title>ERDDAP → Variabili unificate (solo tabledap)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body { font: 16px/1.45 system-ui, Segoe UI, Roboto, sans-serif; margin: 20px; color:#222; }
+    textarea, input, button { font: inherit; }
+    textarea { width: 100%; height: 120px; }
+    .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+    .small { font-size: 0.9em; color:#555; }
+    progress { width: 100%; height: 14px; }
+    pre { background:#f7f7f9; padding:12px; border-radius:8px; max-height: 320px; overflow:auto; }
+    .muted { color:#777; }
+    .ok { color: #0a7a2f; }
+    .warn { color: #b06b00; }
+    .err { color: #a40000; }
+    .chip { display:inline-block; background:#eef; color:#334; padding:2px 8px; border-radius:999px; margin:2px 6px 2px 0; font-size:0.85em; }
+    .grid { display:grid; grid-template-columns: 1fr auto; gap:10px; align-items:center; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    details { margin: 10px 0; }
+    .kpi span { display:inline-block; margin-right:14px; }
+  </style>
+</head>
+<body>
+  <h1>Estrazione variabili da ERDDAP (SOLO tabledap)</h1>
+  <p class="small">
+    Per ciascun server: <span class="mono">tabledap/allDatasets.csv?datasetID,tabledap&amp;distinct()</span> → 
+    <span class="mono">info/&lt;datasetID&gt;/index.csv</span>. Filtriamo i dataset con <strong>tabledap</strong>,
+    eliminiamo variabili non rilevanti (lista statica completa) e quelle con suffisso <span class="mono">_qc</span>/<span class="mono">_QC</span>.
+  </p>
+
+  <label for="servers"><strong>ERDDAP base URLs</strong> (uno per riga)</label>
+  <textarea id="servers">https://seas-erddap.ve.ismar.cnr.it/erddap
+http://erddap-itineris.ve.ismar.cnr.it/erddap
+https://nodc.ogs.it/erddap
+https://erddap.emodnet-physics.eu/erddap</textarea>
+
+  <div class="grid">
+    <div class="row">
+      <label for="concurrency">Concorrenza:</label>
+      <input id="concurrency" type="number" min="1" max="64" value="8" style="width:80px" />
+      <label for="proxy" title="Opzionale: prefisso per CORS proxy (es. https://cors.tuodominio.example/)">CORS proxy:</label>
+      <input id="proxy" type="url" placeholder="https://cors-proxy.example/ (opzionale)" style="width:320px" />
+    </div>
+    <div class="row">
+      <button id="start" type="button">Estrai variabili</button>
+      <button id="copy" type="button" disabled>Copia elenco</button>
+      <button id="download" type="button" disabled>Scarica TXT</button>
+    </div>
+  </div>
+
+  <p class="small muted">
+    Se apri questa pagina in <strong>HTTPS</strong> e nella lista ci sono server <strong>HTTP</strong>, il browser può bloccare le chiamate (mixed content).
+    In tal caso usa un <strong>CORS proxy HTTPS</strong> o servi la pagina via <strong>HTTP</strong> locale (es. <span class="mono">python -m http.server</span>).
+  </p>
+
+  <div class="kpi small muted" id="kpi">Server: 0 • Dataset (tabledap): 0 • Variabili uniche: 0</div>
+  <div>
+    <progress id="prog" max="100" value="0"></progress>
+    <div id="status" class="small muted">In attesa…</div>
+  </div>
+
+  <details>
+    <summary>Dettagli errori</summary>
+    <pre id="errors" class="small"></pre>
+  </details>
+
+  <h2>Variabili (uniche, ordinate)</h2>
+  <div id="chips"></div>
+  <pre id="output"></pre>
+
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+
+  const $ = (id) => document.getElementById(id);
+  const serversEl = $('servers');
+  const startBtn  = $('start');
+  const copyBtn   = $('copy');
+  const dlBtn     = $('download');
+  const prog      = $('prog');
+  const statusEl  = $('status');
+  const errorsEl  = $('errors');
+  const chipsEl   = $('chips');
+  const outEl     = $('output');
+  const concEl    = $('concurrency');
+  const proxyEl   = $('proxy');
+  const kpiEl     = $('kpi');
+
+  // ---- FILTRI richiesti ----
+  // LISTA COMPLETA DI ESCLUSIONI STATICHE
+  // (tutti i nomi originari + quelli forniti da te + quelli suggeriti ora)
+  const bannedStatic = [
+
+    // ESCLUSIONI ORIGINARIE (dalla tua prima lista)
+    'datasetID','accessible','institution','dataStructure','cdm_data_type','class','title',
+    'minLongitude','maxLongitude','longitudeSpacing','minLatitude','maxLatitude','latitudeSpacing',
+    'maxAltitude','minTime','maxTime','timeSpacing','griddap','subset','tabledap','MakeAGraph',
+    'sos','wcs','wms','files','fgdc','iso19115','metadata','sourceUrl','infoUrl','rss','email',
+    'testOutOfDate','outOfDate','summary',
+
+    // ESCLUSIONI CHE MI HAI AGGIUNTO (copiate alla lettera)
+    'countryCode','Cruise','cruise_id','creationdate','data_assembly_center','data_center',
+    'DATA_CENTRE','data_collection_program','data_doi','date_creation','dataownercountrycod',
+    'dataownercountryname','dataowneredmo','dataownername','dataset_uid','dataassemblycenter',
+    'drifter_type','drifter_type_specific','ICES_shipcode','ID','id_argos','idx','imei',
+    'wmo_platform_code','WMO_ID','wmo','url','url_metadata','urlpath','notes','serial_no',
+    'stationCode','StationCountry','stationdid','stationid','StationName',
+
+    // ESCLUSIONI CHE TI PROPONGO COME NON UTILI AI PLOT (nominali, link, flag, metadata, diagnostica, telemetria, ecc.)
+    'abstract','address','author','boat_name','bottle_number','call_name','cast','cruise','deployment_code',
+    'descriptor','details_link','device','event_number','filename','fileType','float_serial_no','instrument',
+    'instrument_id','mission','model','name','node','platform_name','platform_type','platform_code',
+    'platform_owner','project','project_name','provider','sample','sample_rate','station','station_name',
+    'surveyname','landing_page','official_repository','RequestURL','RequestURL_csv','RequestURL_geoJson','DOI',
+    'best_practices_doi','qc_flag','qcflag','flags','flags_temperature','flags_condsal','cyclone_flag',
+    'ATTENTIONFLAG','creationdate','date_update','lastupdate','updatedate','firstdateobservation',
+    'lastdateobservation','metric_start','metric_end','format_version','comments','geometry_container',
+    'wkb_geometry','coordinate_system','battery_voltage','firmware_version','firmware_parameters',
+    'internal_temperature','internal_pressure','serial_no','sensor_type','sensor_id','principal_investigator',
+    'pressure_sensor_temperature','ballast_cmd','ballast_pos','angular_cmd','angular_pos','linear_cmd',
+    'linear_pos','desired_heading','nav_state','nav_resource','cycle_number','dive_num','QV_ODV','QV_ODV_1',
+    'QV_ODV_2','PSMSL','EP_PLATFORM_ID','smru_platform_code'
+  ];
+
+  // Confronto case‑insensitive, senza alterare la lista originale
+  const bannedSet = new Set(bannedStatic.map(s => s.trim().toLowerCase()));
+
+  // CSV parser minimale
+  function parseCSV(text) {
+    const rows = [];
+    let row = [], i=0, cur = '', inQuotes=false;
+    while (i < text.length) {
+      const c = text[i];
+      if (inQuotes) {
+        if (c === '"') {
+          if (text[i+1] === '"') { cur += '"'; i++; }
+          else inQuotes = false;
+        } else cur += c;
+      } else {
+        if (c === '"') inQuotes = true;
+        else if (c === ',') { row.push(cur); cur=''; }
+        else if (c === '\n') { row.push(cur); rows.push(row); row=[]; cur=''; }
+        else if (c === '\r') { /* skip */ }
+        else cur += c;
+      }
+      i++;
+    }
+    if (cur.length || row.length) { row.push(cur); rows.push(row); }
+    return rows;
+  }
+
+  function normalizeBase(url) {
+    url = url.trim();
+    if (!url) return null;
+    url = url.replace(/[?#].*$/, '');
+    if (!/\/erddap\/?$/.test(url)) {
+      url = url.replace(/\/+$/, '') + '/erddap/';
+    } else if (!/\/$/.test(url)) {
+      url += '/';
+    }
+    return url;
+  }
+
+  function withProxy(url, proxyBase) {
+    if (!proxyBase) return url;
+    return proxyBase.replace(/\/+$/, '') + '/' + url.replace(/^https?:\/\//, '');
+  }
+
+  function startsWithHttp(url) {
+    return /^https?:\/\//i.test(url);
+  }
+
+  async function fetchText(url, signal) {
+    if (location.protocol === 'https:' && url.startsWith('http://')) {
+      throw new Error(`Mixed content bloccato dal browser: ${url}`);
+    }
+    const res = await fetch(url, { signal, headers: { 'Accept': 'text/csv,*/*;q=0.8' }});
+    if (!res.ok) throw new Error(`HTTP ${res.status} su ${url}`);
+    return res.text();
+  }
+
+  // Alcuni ERDDAP hanno header+units, altri solo header → autodetect start dei dati
+  function dataStartIndex(rows) {
+    if (!rows || rows.length === 0) return 0;
+    if (rows.length === 1) return 1;
+    const header = rows[0].map(c => c.toLowerCase()).join(',');
+    const maybeUnits = rows[1].join(',').toLowerCase();
+    if (header.includes('datasetid') && !maybeUnits.includes('http') && !/[0-9]+\.[0-9]+/.test(maybeUnits)) {
+      return 2; // classico: header + units
+    }
+    return 1;   // solo header
+  }
+
+  // SOLO tabledap: datasetID + tabledap; teniamo solo righe con tabledap valorizzata
+  async function getTabledapDatasetIDs(base, proxy, controller) {
+    const url = withProxy(`${base}tabledap/allDatasets.csv?datasetID,tabledap&distinct()`, proxy);
+    const csv = await fetchText(url, controller.signal);
+    const rows = parseCSV(csv);
+    const start = dataStartIndex(rows);
+    const ids = [];
+    for (let i=start; i<rows.length; i++) {
+      const r = rows[i];
+      if (!r || r.length < 2) continue;
+      const id  = (r[0]||'').trim();
+      const tdp = (r[1]||'').trim();
+      if (id && tdp) ids.push(id);
+    }
+    return ids;
+  }
+
+  async function getVariablesForDataset(base, datasetID, proxy, controller) {
+    const url = withProxy(`${base}info/${encodeURIComponent(datasetID)}/index.csv`, proxy);
+    const csv = await fetchText(url, controller.signal);
+    const rows = parseCSV(csv);
+    if (!rows.length) return [];
+    const header = rows[0] || [];
+    const rowTypeIdx = header.indexOf('Row Type');
+    const varNameIdx = header.indexOf('Variable Name');
+    const start = 1; // per info/index.csv c'è sempre l'header
+    const vars = [];
+    if (rowTypeIdx === -1 || varNameIdx === -1) {
+      for (let i=start; i<rows.length; i++) {
+        const r = rows[i];
+        if (!r || r.length < 2) continue;
+        if ((r[0]||'').toLowerCase() === 'variable') vars.push((r[1]||'').trim());
+      }
+    } else {
+      for (let i=start; i<rows.length; i++) {
+        const r = rows[i];
+        if (!r || r.length <= Math.max(rowTypeIdx, varNameIdx)) continue;
+        if ((r[rowTypeIdx]||'').toLowerCase() === 'variable') {
+          const name = (r[varNameIdx]||'').trim();
+          if (name) vars.push(name);
+        }
+      }
+    }
+    return vars;
+  }
+
+  function updateProgress(done, total, label='') {
+    const pct = total ? Math.round((done/total)*100) : 0;
+    prog.max = 100; prog.value = pct;
+    statusEl.innerHTML = `${label} <span class="muted">(${done}/${total}, ${pct}%)</span>`;
+  }
+
+  function setKpi(servers, datasets, vars) {
+    kpiEl.textContent = `Server: ${servers} • Dataset (tabledap): ${datasets} • Variabili uniche: ${vars}`;
+  }
+
+  function logError(msg) {
+    errorsEl.textContent += msg + '\n';
+  }
+
+  function passesFilters(v) {
+    if (!v) return false;
+    const name = v.trim();
+    const low  = name.toLowerCase();
+    if (bannedSet.has(low)) return false;      // filtro statico
+    if (/_qc$/i.test(name)) return false;      // suffisso _qc/_QC case-insensitive
+    return true;
+  }
+
+  async function run() {
+    startBtn.disabled = true; copyBtn.disabled = true; dlBtn.disabled = true;
+    chipsEl.innerHTML = ''; outEl.textContent = ''; prog.value = 0; statusEl.textContent = 'Avvio…';
+    errorsEl.textContent = ''; setKpi(0,0,0);
+
+    const proxy = (proxyEl.value || '').trim();
+    const concurrency = Math.max(1, Math.min(64, Number(concEl.value||8)));
+
+    const bases = (serversEl.value || '')
+      .split('\n')
+      .map(s => s.trim())
+      .filter(Boolean)
+      .map(normalizeBase);
+
+    if (!bases.length) {
+      statusEl.innerHTML = '<span class="warn">Inserisci almeno un ERDDAP base URL.</span>';
+      startBtn.disabled = false;
+      return;
+    }
+
+    if (location.protocol === 'https:' && !proxy) {
+      const hasHttp = bases.some(b => b.startsWith('http://'));
+      if (hasHttp) {
+        logError('Attenzione: pagina HTTPS con endpoint HTTP e nessun CORS proxy: il browser potrebbe bloccare le chiamate (mixed content).');
+      }
+    }
+
+    const controller = new AbortController();
+
+    try {
+      // 1) Dataset tabledap per server
+      statusEl.textContent = 'Scarico la lista dei dataset (SOLO tabledap) da ogni ERDDAP…';
+      let allIDs = [];
+      let reachedServers = 0;
+      for (let i=0; i<bases.length; i++) {
+        const b = bases[i];
+        try {
+          if (!startsWithHttp(b)) throw new Error('URL base non valido');
+          const ids = await getTabledapDatasetIDs(b, proxy, controller);
+          reachedServers++;
+          allIDs = allIDs.concat(ids.map(id => ({ base: b, id })));
+          updateProgress(i+1, bases.length, `Dataset (tabledap) raccolti da ${i+1}/${bases.length} server`);
+        } catch (e) {
+          logError(`[allDatasets] ${b} → ${e.message}`);
+          updateProgress(i+1, bases.length, `Errore su ${b}`);
+        }
+      }
+      setKpi(reachedServers, allIDs.length, 0);
+
+      if (!allIDs.length) {
+        statusEl.innerHTML = '<span class="err">Nessun dataset tabledap trovato. Vedi “Dettagli errori”.</span>';
+        startBtn.disabled = false;
+        return;
+      }
+
+      // 2) Variabili per ciascun dataset (pool concorrente) + filtri
+      const total = allIDs.length;
+      let done = 0;
+      const unique = new Map(); // chiave lowerCase → Map(forma→conteggio)
+      function addVar(v) {
+        const key = v.toLowerCase();
+        if (!unique.has(key)) unique.set(key, new Map());
+        const count = unique.get(key).get(v) || 0;
+        unique.get(key).set(v, count + 1);
+      }
+
+      async function worker(queue) {
+        while (true) {
+          const item = queue.pop();
+          if (!item) return;
+          const { base, id } = item;
+          try {
+            const vars = await getVariablesForDataset(base, id, proxy, controller);
+            vars.filter(passesFilters).forEach(addVar);
+          } catch (e) {
+            logError(`[info] ${base} :: ${id} → ${e.message}`);
+          } finally {
+            done++;
+            if (done % 25 === 0 || done === total) {
+              updateProgress(done, total, 'Estrazione variabili…');
+              setKpi(reachedServers, total, unique.size);
+            }
+          }
+        }
+      }
+
+      const queue = allIDs.slice().reverse(); // LIFO
+      const workers = Array.from({length: concurrency}, () => worker(queue));
+      await Promise.all(workers);
+
+      // 3) Dedup + sort
+      const finalVars = [];
+      for (const [, forms] of unique.entries()) {
+        let best = null, bestCount = -1;
+        for (const [form, count] of forms.entries()) {
+          if (count > bestCount) { best = form; bestCount = count; }
+        }
+        finalVars.push(best);
+      }
+      finalVars.sort((a,b) => a.localeCompare(b, undefined, { sensitivity:'base' }));
+
+      // 4) Output
+      outEl.textContent = finalVars.join('\n');
+      chipsEl.innerHTML = finalVars.map(v => `<span class="chip">${v}</span>`).join('');
+      statusEl.innerHTML = `<span class="ok">Fatto.</span>`;
+      setKpi(reachedServers, total, finalVars.length);
+      if (errorsEl.textContent.trim()) statusEl.innerHTML += ' (con alcuni errori, vedi sotto)';
+
+      // 5) Azioni
+      copyBtn.disabled = false;
+      dlBtn.disabled = false;
+
+      copyBtn.onclick = async () => {
+        try { await navigator.clipboard.writeText(finalVars.join('\n')); copyBtn.textContent = 'Copiato!'; setTimeout(()=>copyBtn.textContent='Copia elenco',1200); }
+        catch { alert('Copia non riuscita'); }
+      };
+      dlBtn.onclick = () => {
+        const blob = new Blob([finalVars.join('\n')], {type:'text/plain;charset=utf-8'});
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'erddap-variabili-tabledap.txt';
+        a.click();
+        URL.revokeObjectURL(a.href);
+      };
+
+    } catch (e) {
+      statusEl.innerHTML = `<span class="err">Errore fatale: ${e.message}</span>`;
+      logError(`[fatal] ${e.message}`);
+    } finally {
+      startBtn.disabled = false;
+    }
+  }
+
+  startBtn.addEventListener('click', run);
+});
+</script>
+</body>
+</html>
